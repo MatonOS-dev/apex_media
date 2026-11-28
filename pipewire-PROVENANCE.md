@@ -17,6 +17,7 @@ records the selected commits and ALSA-lib archive hash.
 | GLib | `41eca60845d3fc309af361f5e7f801ba339099aa` (2.84.4) | LGPL-2.1-or-later (`COPYING`) | WirePlumber runtime (GLib/GObject/GIO); bundled PCRE2 is BSD-3-Clause and proxy-libintl is LGPL-2.1 |
 | libffi | `83d0cfd00d7d37af4b4349511d29f1f0512621b3` | MIT (`LICENSE`) | GLib FFI dependency |
 | libudev-zero | `7a6eee2db11f2eb0f7fd065ae9597fcd270e6734` | ISC (`LICENSE`) | udev-compatible enumeration and hotplug |
+| hwdata | `1cf7032160ad57e2eaad36c4f23eede1edd8203b` (v0.413) | GPL-2.0-or-later OR XFree86-1.0 (`LICENSE`; `pci.ids` header also offers BSD-3-Clause) | USB and PCI vendor/model names |
 | Lua | 5.5.0; source SHA-256 `57ccc32bbbd005cab75bcc52444052535af691789dba2b9016d5c50640d68b3d`; Meson WrapDB patch SHA-256 `69ec4a2dd99ecf8e84830093d418f3a5be1202f16ba8d636b3008b67506e5cca` | MIT (`doc/readme.html`) | Built statically into WirePlumber |
 
 The reviewed license texts contain no GPLv3-licensed linked component. The

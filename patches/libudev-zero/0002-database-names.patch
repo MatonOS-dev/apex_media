@@ -1,0 +1,128 @@
+From: MatonOS
+Subject: [PATCH] Fill ID_*_FROM_DATABASE from usb.ids and pci.ids
+
+Without udevd there is no hwdb import, so PipeWire named a webcam
+"USB Device 0x46d:0x81b" where a desktop shows "Logitech, Inc. Webcam C310".
+Look USB (idVendor/idProduct) and PCI (vendor/device) parents up in the
+hwdata files, matching systemd-udev's vendor and model names.
+---
+diff --git a/Makefile b/Makefile
+index 3ee5dea..03c42f2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -7,8 +7,10 @@ SHAREDIR = ${PREFIX}/share
+ INCLUDEDIR = ${PREFIX}/include
+ PKGCONFIGDIR = ${LIBDIR}/pkgconfig
+ USB_IDS_PATH = ${SHAREDIR}/hwdata/usb.ids
++PCI_IDS_PATH = ${SHAREDIR}/hwdata/pci.ids
+ XCFLAGS = ${CPPFLAGS} ${CFLAGS} -std=c99 -fPIC -D_XOPEN_SOURCE=700 \
+ 		  -DUSB_IDS_PATH=\"${USB_IDS_PATH}\" \
++		  -DPCI_IDS_PATH=\"${PCI_IDS_PATH}\" \
+ 		  -Wall -Wextra -Wpedantic -Wmissing-prototypes -Wstrict-prototypes \
+ 		  -Wno-unused-parameter
+ XLDFLAGS = ${LDFLAGS} -shared -Wl,-soname,libudev.so.1
+diff --git a/udev_device.c b/udev_device.c
+index 58fe059..f65e8b3 100644
+--- a/udev_device.c
++++ b/udev_device.c
+@@ -517,12 +517,100 @@ static void set_properties_from_evdev(struct udev_device *udev_device)
+     }
+ }
+ 
++/* Look a vendor (product < 0) or vendor:product name up in a usb.ids or
++ * pci.ids file; both share one format. Without udevd's hwdb this gives
++ * PipeWire the same ID_*_FROM_DATABASE names as a desktop. */
++static int ids_lookup(const char *path, unsigned int vendor, long product, char *buf, size_t buflen)
++{
++    char *line = NULL, *name;
++    size_t cap = 0, len;
++    int in_vendor = 0;
++    unsigned int id;
++    FILE *f;
++
++    buf[0] = '\0';
++    f = fopen(path, "re");
++    if (!f) {
++        return 0;
++    }
++    while (getline(&line, &cap, f) != -1) {
++        if (line[0] == '#' || line[0] == '\n') {
++            continue;
++        }
++        if (!in_vendor) {
++            if (line[0] == '\t' || sscanf(line, "%04x", &id) != 1 || id != vendor) {
++                continue;
++            }
++            if (product >= 0) {
++                in_vendor = 1;
++                continue;
++            }
++            name = line + 4;
++        } else {
++            if (line[0] != '\t') {
++                break;
++            }
++            if (line[1] == '\t' || sscanf(line + 1, "%04x", &id) != 1 || id != (unsigned int)product) {
++                continue;
++            }
++            name = line + 5;
++        }
++        while (*name == ' ') {
++            name++;
++        }
++        len = strlen(name);
++        while (len > 0 && (name[len - 1] == '\n' || name[len - 1] == '\r')) {
++            name[--len] = '\0';
++        }
++        snprintf(buf, buflen, "%s", name);
++        break;
++    }
++    free(line);
++    fclose(f);
++    return buf[0] != '\0';
++}
++
++static void set_database_names(struct udev_device *udev_device)
++{
++    const char *vendor = NULL, *product = NULL, *path = NULL, *devtype;
++    struct udev_device *dev;
++    char name[256];
++
++    devtype = udev_device_get_devtype(udev_device);
++    dev = devtype && strcmp(devtype, "usb_device") == 0 ? udev_device :
++          udev_device_get_parent_with_subsystem_devtype(udev_device, "usb", "usb_device");
++    if (dev) {
++        vendor = udev_device_get_sysattr_value(dev, "idVendor");
++        product = udev_device_get_sysattr_value(dev, "idProduct");
++        path = USB_IDS_PATH;
++    } else {
++        const char *subsystem = udev_device_get_subsystem(udev_device);
++        dev = subsystem && strcmp(subsystem, "pci") == 0 ? udev_device :
++              udev_device_get_parent_with_subsystem_devtype(udev_device, "pci", NULL);
++        if (dev) {
++            vendor = udev_device_get_sysattr_value(dev, "vendor");
++            product = udev_device_get_sysattr_value(dev, "device");
++            path = PCI_IDS_PATH;
++        }
++    }
++    if (!vendor || !product) {
++        return;
++    }
++    if (ids_lookup(path, (unsigned int)strtoul(vendor, NULL, 16), -1, name, sizeof(name))) {
++        udev_list_entry_add(&udev_device->properties, "ID_VENDOR_FROM_DATABASE", name, 0);
++    }
++    if (ids_lookup(path, (unsigned int)strtoul(vendor, NULL, 16), (long)strtoul(product, NULL, 16), name, sizeof(name))) {
++        udev_list_entry_add(&udev_device->properties, "ID_MODEL_FROM_DATABASE", name, 0);
++    }
++}
++
+ static void set_properties_from_props(struct udev_device *udev_device)
+ {
+     const char *sysname, *subsystem;
+     struct udev_device *parent;
+     char id[256];
+ 
++    set_database_names(udev_device);
+     subsystem = udev_device_get_subsystem(udev_device);
+ 
+     if (!subsystem || strcmp(subsystem, "drm") != 0) {
