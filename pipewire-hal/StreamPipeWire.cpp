@@ -325,14 +325,20 @@ void StreamPipeWire::processBuffer() {
             chunk.size = bytes;
             chunk.stride = mFrameBytes;
         } else {
-            transferred = std::min(capacity, mPlaybackQueue.size());
+            // Fill only what the graph asked for this cycle; reporting maxsize
+            // pads every quantum with a long silent tail (audible ticking).
+            size_t want = capacity - capacity % mFrameBytes;
+            if (pwBuffer->requested != 0) {
+                want = std::min(want, static_cast<size_t>(pwBuffer->requested) * mFrameBytes);
+            }
+            transferred = std::min(want, mPlaybackQueue.size());
             transferred -= transferred % mFrameBytes;
             auto* dst = static_cast<uint8_t*>(data.data);
             for (size_t i = 0; i < transferred; ++i) {
                 dst[i] = mPlaybackQueue.front();
                 mPlaybackQueue.pop_front();
             }
-            if (transferred < capacity) memset(dst + transferred, 0, capacity - transferred);
+            if (transferred < want) memset(dst + transferred, 0, want - transferred);
             const float boost = getPipeWireDeviceBoost(mActiveIdentity);
             if (!mUsePcmBoost && boost != mAppliedBoost) {
                 float volume = boost;
@@ -367,7 +373,7 @@ void StreamPipeWire::processBuffer() {
                 }
             }
             chunk.offset = 0;
-            chunk.size = capacity;
+            chunk.size = static_cast<uint32_t>(want);
             chunk.stride = mFrameBytes;
             mFramesTransferred += static_cast<int64_t>(transferred / mFrameBytes);
         }
