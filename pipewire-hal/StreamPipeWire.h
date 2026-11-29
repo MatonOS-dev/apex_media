@@ -69,6 +69,7 @@ class StreamPipeWire : public StreamCommonImpl {
     std::deque<uint8_t> mPlaybackQueue;
     std::deque<uint8_t> mCaptureQueue;
     int64_t mFramesTransferred = 0;
+    size_t mRequestedBytes = 0;  // last pw_buffer.requested, bytes (buffer mutex)
     bool mInitialized = false;
     bool mShutdown = false;
     bool mDrained = false;

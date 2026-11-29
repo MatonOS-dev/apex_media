@@ -331,6 +331,7 @@ void StreamPipeWire::processBuffer() {
             if (pwBuffer->requested != 0) {
                 want = std::min(want, static_cast<size_t>(pwBuffer->requested) * mFrameBytes);
             }
+            mRequestedBytes = want;
             transferred = std::min(want, mPlaybackQueue.size());
             transferred -= transferred % mFrameBytes;
             auto* dst = static_cast<uint8_t*>(data.data);
@@ -436,10 +437,13 @@ void StreamPipeWire::processBuffer() {
         for (size_t i = 0; i < byteCount; ++i) {
             mPlaybackQueue.push_back(static_cast<const uint8_t*>(buffer)[i]);
         }
-        const int64_t expectedFrames = mFramesTransferred + static_cast<int64_t>(frameCount);
+        // Block only until the queue is back down to one graph cycle plus this
+        // write: a PipeWire quantum is usually longer than an Android period,
+        // so waiting for full consumption starves every cycle.
+        const size_t target = std::max(mRequestedBytes, byteCount);
         const bool complete = mBufferChanged.wait_for(
                 lock, std::chrono::milliseconds(kOperationTimeoutMs),
-                [&] { return mFramesTransferred >= expectedFrames || mState == PW_STREAM_STATE_ERROR; });
+                [&] { return mPlaybackQueue.size() <= target || mState == PW_STREAM_STATE_ERROR; });
         if (!complete || mState == PW_STREAM_STATE_ERROR) {
             lock.unlock();
             if (!mPipeWireDown.exchange(true)) {
