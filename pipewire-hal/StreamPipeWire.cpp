@@ -392,25 +392,36 @@ void StreamPipeWire::processBuffer() {
     const size_t byteCount = frameCount * mFrameBytes;
     std::unique_lock lock(mBufferMutex);
     if (mInput) {
+        // Wait at most one buffer period so a stalled source yields paced
+        // silence instead of blocking the reader; only a stall lasting
+        // kOperationTimeoutMs counts as PipeWire being down.
+        const auto period = std::chrono::nanoseconds(static_cast<int64_t>(
+                static_cast<double>(frameCount) * 1e9 / static_cast<double>(mSampleRate)));
         const bool ready = mBufferChanged.wait_for(
-                lock, std::chrono::milliseconds(kOperationTimeoutMs),
+                lock, period,
                 [&] { return mCaptureQueue.size() >= byteCount || mState == PW_STREAM_STATE_ERROR; });
-        if (!ready || mState == PW_STREAM_STATE_ERROR) {
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (ready) mCaptureStalledSinceNs = 0;
+        else if (mCaptureStalledSinceNs == 0) mCaptureStalledSinceNs = now;
+        if (mState == PW_STREAM_STATE_ERROR ||
+            (!ready && now - mCaptureStalledSinceNs >= kOperationTimeoutMs * 1000000LL)) {
             lock.unlock();
+            mCaptureStalledSinceNs = 0;
             if (!mPipeWireDown.exchange(true)) {
-                LOG(ERROR) << __func__ << ": capture transfer timed out frames=" << frameCount
-                           << " node=" << kCaptureNodeName;
+                LOG(ERROR) << __func__ << ": capture stalled for " << kOperationTimeoutMs
+                           << " ms frames=" << frameCount << " node=" << kCaptureNodeName;
             }
-            mNextRetryNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch()).count() +
-                           1000000000LL;
+            mNextRetryNs = now + 1000000000LL;
             return transferWithoutPipeWire(buffer, frameCount, actualFrameCount, latencyMs);
         }
         auto* dst = static_cast<uint8_t*>(buffer);
-        for (size_t i = 0; i < byteCount; ++i) {
+        const size_t available = std::min(byteCount, mCaptureQueue.size());
+        for (size_t i = 0; i < available; ++i) {
             dst[i] = mCaptureQueue.front();
             mCaptureQueue.pop_front();
         }
+        if (available < byteCount) memset(dst + available, 0, byteCount - available);
     } else {
         if (mPlaybackQueue.size() + byteCount > kMaxQueuedBytes) {
             LOG(ERROR) << __func__ << ": playback queue limit exceeded frames=" << frameCount;

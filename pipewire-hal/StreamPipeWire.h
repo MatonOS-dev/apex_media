@@ -75,6 +75,7 @@ class StreamPipeWire : public StreamCommonImpl {
     bool mLoopStarted = false;
     std::atomic<bool> mPipeWireDown{false};
     std::atomic<int64_t> mNextRetryNs{0};
+    int64_t mCaptureStalledSinceNs = 0;  // reader thread only
     std::string mActiveIdentity;
     float mAppliedBoost = 1.0f;
     bool mUsePcmBoost = true;
