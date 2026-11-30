@@ -16,8 +16,9 @@ app-local patches add the no-op `none` mDNS backend, configure
 `general.hw_addr` so the protocol name uses that persisted identifier, and
 skip separate `librt`/`libpthread` configure probes on bionic.
 The app-local `native/android-pthread-cancel.c` layer implements cooperative
-cancellation at interrupted blocking calls and routes thread cleanup through
-the platform's `pthread_exit`, keeping Shairport Sync's cleanup handlers.
+cancellation at interrupted blocking calls and timed condition waits, then
+routes thread cleanup through the platform's `pthread_exit`, keeping
+Shairport Sync's cleanup handlers.
 
 The app is off by default. Its activity is opened from Settings → Audio →
 AirPlay; it is not a launcher app. Once enabled, a connected-device foreground
@@ -83,6 +84,9 @@ The native output must be an x86_64 ELF PIE. Inspect it with the NDK
 - QEMU has no iPhone/Mac AirPlay client in the current test workflow, so the
   end-to-end discovery and audio test requires real hardware and an Apple
   sender.
+- The bionic pthread-cancellation compatibility layer cross-compiles, but
+  cancellation and stream teardown still need a real-device test. Check
+  sender disconnect, reconnect, and receiver shutdown during hardware testing.
 - Android 17 API 37 SDK stubs are not present in this checkout's AOSP SDK
   staging (which currently has API 35 and 36). The local Android SDK platform
   37.0 is installed, and `tools/build-apps.sh` installs it when missing.
