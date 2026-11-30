@@ -1,0 +1,30 @@
+diff --git a/shairport.c b/shairport.c
+index eeb2896..0000000 100644
+--- a/shairport.c
++++ b/shairport.c
+@@ -2577,6 +2577,25 @@
+ 
+   uint8_t ap_md5[16];
+ 
++  // MatonOS supplies a stable, app-generated AirPlay hardware address. This
++  // makes the classic AirPlay 1 service name stable and lets Android NSD
++  // publish the exact same name as Shairport Sync's protocol responses.
++  const char *configured_hw_addr = NULL;
++  if (config.cfg && config_lookup_string(config.cfg, "general.hw_addr", &configured_hw_addr)) {
++    if (strlen(configured_hw_addr) != 12)
++      die("general.hw_addr must contain exactly 12 hexadecimal digits");
++    for (size_t hw_i = 0; hw_i < 6; hw_i++) {
++      char hex[3] = {configured_hw_addr[hw_i * 2], configured_hw_addr[hw_i * 2 + 1], '\0'};
++      char *end = NULL;
++      unsigned long byte = strtoul(hex, &end, 16);
++      if (end != hex + 2 || byte > 255)
++        die("general.hw_addr contains invalid hexadecimal data at byte %zu", hw_i);
++      config.hw_addr[hw_i] = (uint8_t)byte;
++    }
++    config.hw_addr[6] = 0;
++    config.hw_addr[7] = 0;
++  }
++
+   // debug(1, "size of hw_addr is %u.", sizeof(config.hw_addr));
+ #ifdef CONFIG_OPENSSL
+   EVP_MD_CTX *mdctx = EVP_MD_CTX_new();

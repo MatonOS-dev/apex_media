@@ -16,3 +16,4 @@ local.properties
 /pipewire-hal/prebuilt/
 /apex/prebuilt/
 /apex/Android.bp
+/airplay-receiver/app/src/main/jniLibs/x86_64/

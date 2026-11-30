@@ -1,0 +1,23 @@
+diff --git a/configure.ac b/configure.ac
+index 37593e6..0000000 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -40,5 +40,8 @@
+ 
+ # Checks for libraries.
+ if test "x${with_os}" = xlinux -o "x${with_os}" = xfreebsd ; then
+- AC_CHECK_LIB([rt],[clock_gettime], , AC_MSG_ERROR(librt needed))
++ case "$host_alias" in
++ *android*) ;;
++ *) AC_CHECK_LIB([rt],[clock_gettime], , AC_MSG_ERROR(librt needed)) ;;
++ esac
+ fi
+@@ -65,4 +68,7 @@
+ ##### so we add the -pthread compilation flag in AMFLAGS in the Makefile.am as well.
+ 
+-AC_CHECK_LIB([pthread],[pthread_create], , AC_MSG_ERROR(pthread library needed))
++case "$host_alias" in
++*android*) ;;
++*) AC_CHECK_LIB([pthread],[pthread_create], , AC_MSG_ERROR(pthread library needed)) ;;
++esac
+ AC_CHECK_LIB([m],[exp], , AC_MSG_ERROR(maths library needed))
