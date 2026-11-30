@@ -41,6 +41,8 @@ class StreamPipeWire : public StreamCommonImpl {
     static void onDrained(void* userData);
     ::android::status_t startPipeWire();
     ::android::status_t connectPipeWireNode(const std::string& targetName);
+    // Software level when the stream volume control is unavailable.
+    void applyPcmGain(uint8_t* pcm, size_t bytes, float gain) const;
     bool reconnectPipeWireIfDue();
     ::android::status_t transferWithoutPipeWire(void* buffer, size_t frameCount,
                                                 size_t* actualFrameCount, int32_t* latencyMs);

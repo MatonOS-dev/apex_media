@@ -144,7 +144,7 @@ StreamPipeWire::~StreamPipeWire() {
     mCoreListenerInstalled = true;
 
     const auto& devices = getConnectedDevices();
-    if (!mInput && !devices.empty()) mActiveIdentity = pipeWireIdentity(devices.front().address);
+    if (!devices.empty()) mActiveIdentity = pipeWireIdentity(devices.front().address);
     const std::string targetNode = getPipeWireTargetName(mActiveIdentity);
     pw_properties* properties = pw_properties_new(
             PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, mInput ? "Capture" : "Playback",
@@ -180,7 +180,7 @@ StreamPipeWire::~StreamPipeWire() {
         stopPipeWire();
         return connectStatus;
     }
-    if (!mInput) {
+    {
         const float boost = getPipeWireDeviceBoost(mActiveIdentity);
         float volume = boost;
         const int volumeResult = pw_stream_set_control(mStream, SPA_PROP_volume, 1, &volume);
@@ -196,6 +196,28 @@ StreamPipeWire::~StreamPipeWire() {
     }
     pw_thread_loop_unlock(mLoop);
     return ::android::OK;
+}
+
+void StreamPipeWire::applyPcmGain(uint8_t* pcm, size_t bytes, float gain) const {
+    if (gain == 1.0f) return;
+    if (mSpaFormat == SPA_AUDIO_FORMAT_F32_LE) {
+        for (size_t i = 0; i + sizeof(float) <= bytes; i += sizeof(float)) {
+            float sample;
+            memcpy(&sample, pcm + i, sizeof(sample));
+            sample *= gain;
+            memcpy(pcm + i, &sample, sizeof(sample));
+        }
+        return;
+    }
+    for (size_t i = 0; i + sizeof(int16_t) <= bytes; i += sizeof(int16_t)) {
+        int16_t sample;
+        memcpy(&sample, pcm + i, sizeof(sample));
+        const int32_t scaled = static_cast<int32_t>(std::lround(sample * gain));
+        const int16_t output = static_cast<int16_t>(std::clamp(
+                scaled, static_cast<int32_t>(std::numeric_limits<int16_t>::min()),
+                static_cast<int32_t>(std::numeric_limits<int16_t>::max())));
+        memcpy(pcm + i, &output, sizeof(output));
+    }
 }
 
 ::android::status_t StreamPipeWire::connectPipeWireNode(const std::string& targetNode) {
@@ -319,6 +341,20 @@ void StreamPipeWire::processBuffer() {
     spa_chunk& chunk = *data.chunk;
     const size_t capacity = data.maxsize;
     size_t transferred = 0;
+    // Per-device level: output boost or microphone level, applied as stream volume.
+    const float boost = getPipeWireDeviceBoost(mActiveIdentity);
+    if (!mUsePcmBoost && boost != mAppliedBoost) {
+        float volume = boost;
+        const int result = pw_stream_set_control(mStream, SPA_PROP_volume, 1, &volume);
+        if (result < 0) {
+            LOG(ERROR) << __func__ << ": pw_stream_set_control(volume) failed identity="
+                       << mActiveIdentity << " multiplier=" << boost << " result=" << result
+                       << "; using PCM gain fallback";
+            mUsePcmBoost = true;
+        } else {
+            mAppliedBoost = boost;
+        }
+    }
     {
         std::lock_guard lock(mBufferMutex);
         if (mInput) {
@@ -332,7 +368,8 @@ void StreamPipeWire::processBuffer() {
                 LOG(ERROR) << __func__ << ": capture queue overflow; dropped=" << discard
                            << " bytes";
             }
-            const auto* src = static_cast<const uint8_t*>(data.data) + chunk.offset;
+            auto* src = static_cast<uint8_t*>(data.data) + chunk.offset;
+            if (mUsePcmBoost) applyPcmGain(src, bytes, boost);
             mCaptureQueue.insert(mCaptureQueue.end(), src, src + bytes);
             transferred = bytes;
             chunk.offset = 0;
@@ -354,39 +391,7 @@ void StreamPipeWire::processBuffer() {
                 mPlaybackQueue.pop_front();
             }
             if (transferred < want) memset(dst + transferred, 0, want - transferred);
-            const float boost = getPipeWireDeviceBoost(mActiveIdentity);
-            if (!mUsePcmBoost && boost != mAppliedBoost) {
-                float volume = boost;
-                const int result = pw_stream_set_control(mStream, SPA_PROP_volume, 1, &volume);
-                if (result < 0) {
-                    LOG(ERROR) << __func__ << ": pw_stream_set_control(volume) failed identity="
-                               << mActiveIdentity << " multiplier=" << boost << " result=" << result
-                               << "; using PCM gain fallback";
-                    mUsePcmBoost = true;
-                } else {
-                    mAppliedBoost = boost;
-                }
-            }
-            if (mUsePcmBoost && boost != 1.0f) {
-                if (mSpaFormat == SPA_AUDIO_FORMAT_F32_LE) {
-                    for (size_t i = 0; i < transferred; i += sizeof(float)) {
-                        float sample;
-                        memcpy(&sample, dst + i, sizeof(sample));
-                        sample *= boost;
-                        memcpy(dst + i, &sample, sizeof(sample));
-                    }
-                } else {
-                    for (size_t i = 0; i < transferred; i += sizeof(int16_t)) {
-                        int16_t sample;
-                        memcpy(&sample, dst + i, sizeof(sample));
-                        const int32_t scaled = static_cast<int32_t>(std::lround(sample * boost));
-                        const int16_t output = static_cast<int16_t>(std::clamp(
-                                scaled, static_cast<int32_t>(std::numeric_limits<int16_t>::min()),
-                                static_cast<int32_t>(std::numeric_limits<int16_t>::max())));
-                        memcpy(dst + i, &output, sizeof(output));
-                    }
-                }
-            }
+            if (mUsePcmBoost) applyPcmGain(dst, transferred, boost);
             chunk.offset = 0;
             chunk.size = static_cast<uint32_t>(want);
             chunk.stride = mFrameBytes;
@@ -580,12 +585,13 @@ ndk::ScopedAStatus StreamPipeWire::setConnectedDevices(
         const std::vector<::aidl::android::media::audio::common::AudioDevice>& devices) {
     auto status = StreamCommonImpl::setConnectedDevices(devices);
     if (!status.isOk()) return status;
-    if (mInput || devices.empty()) return status;
+    if (devices.empty()) return status;
     mActiveIdentity = pipeWireIdentity(devices.front().address);
     const std::string targetNode = getPipeWireTargetName(mActiveIdentity);
-    if (targetNode.empty()) {
+    // An empty identity is a template device (no PipeWire address): follow the default.
+    if (targetNode.empty() && !mActiveIdentity.empty()) {
         LOG(ERROR) << __func__ << ": no PipeWire node for address=" << mActiveIdentity
-                   << "; stream follows the default sink";
+                   << "; stream follows the default node";
     }
     LOG(INFO) << __func__ << ": address=" << mActiveIdentity << " target.object=" << targetNode
               << " live=" << (!mPipeWireDown && mState != PW_STREAM_STATE_ERROR &&

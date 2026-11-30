@@ -179,18 +179,21 @@ ndk::ScopedAStatus AudioControlChannel::call(const std::string& command,
     }
     std::lock_guard lock(gMutex);
     if (gBoosts.empty()) loadBoostsLocked();
-    if (command == "devices" || command == "get_devices") {
+    // get_devices = outputs, get_input_devices = microphones, both with id/name/level.
+    const bool listing = command == "get_devices" || command == "get_input_devices";
+    const bool wantInput = command == "get_input_devices";
+    if (command == "devices" || listing) {
         std::ostringstream json;
         json << "{\"devices\":[";
         bool first = true;
         for (const auto& [id, device] : gDevices) {
-            if (command == "get_devices" && device.input) continue;
+            if (listing && device.input != wantInput) continue;
             if (!first) json << ',';
             first = false;
             json << "{\"type\":\"" << deviceType(device.input) << "\",\"address\":\""
                  << escapeJson(id) << "\",\"description\":\""
                  << escapeJson(device.name) << '\"';
-            if (command == "get_devices") {
+            if (listing) {
                 const auto boost = gBoosts.find(id);
                 json << ",\"id\":\"" << escapeJson(id) << "\",\"name\":\""
                      << escapeJson(device.name) << "\",\"multiplier\":"
