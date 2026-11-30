@@ -25,6 +25,7 @@ namespace {
 constexpr char kBoostFile[] = "/data/vendor/maton-audio/device-boosts.conf";
 struct Device {
     uint32_t nodeId;
+    std::string nodeName;
     std::string identity;
     std::string name;
     bool input;
@@ -90,7 +91,8 @@ bool jsonNumber(const std::string& json, const char* key, float* value) {
 }
 }  // namespace
 
-void setPipeWireDevice(uint32_t nodeId, const std::string& identity, const std::string& name,
+void setPipeWireDevice(uint32_t nodeId, const std::string& nodeName, const std::string& identity,
+                       const std::string& name,
                        bool connected, bool input) {
     std::vector<std::shared_ptr<::aidl::vendor::matonos::channel::IChannelListener>> listeners;
     std::string description = name;
@@ -98,7 +100,7 @@ void setPipeWireDevice(uint32_t nodeId, const std::string& identity, const std::
     {
         std::lock_guard lock(gMutex);
         if (connected) {
-            gDevices[identity] = Device{nodeId, identity, name, input};
+            gDevices[identity] = Device{nodeId, nodeName, identity, name, input};
         } else {
             const auto it = gDevices.find(identity);
             if (it == gDevices.end()) return;
@@ -157,10 +159,10 @@ std::string pipeWireIdentity(
            std::to_string(bytes[2]) + "." + std::to_string(bytes[3]);
 }
 
-uint32_t getPipeWireTargetNode(const std::string& identity) {
+std::string getPipeWireTargetName(const std::string& identity) {
     std::lock_guard lock(gMutex);
     const auto it = gDevices.find(identity);
-    return it == gDevices.end() ? std::numeric_limits<uint32_t>::max() : it->second.nodeId;
+    return it == gDevices.end() ? "" : it->second.nodeName;
 }
 
 ndk::ScopedAStatus AudioControlChannel::call(const std::string& command,

@@ -29,11 +29,14 @@ class AudioControlChannel final : public ::aidl::vendor::matonos::channel::BnCha
     ndk::ScopedAStatus getUpdateStatus(std::string* result) override;
 };
 
-void setPipeWireDevice(uint32_t nodeId, const std::string& identity, const std::string& name,
+void setPipeWireDevice(uint32_t nodeId, const std::string& nodeName, const std::string& identity,
+                       const std::string& name,
                        bool connected, bool input);
 std::string getPipeWireDeviceName(const std::string& identity, bool input);
 float getPipeWireDeviceBoost(const std::string& identity);
-uint32_t getPipeWireTargetNode(const std::string& identity);
+// node.name of the PipeWire node behind an address, empty when unknown. Streams
+// target it by name (target.object) so a re-created node (new id) is followed.
+std::string getPipeWireTargetName(const std::string& identity);
 // Framework address of a PipeWire port -> identity string ("a.b.c.d"). IP
 // ports arrive as the ipv4 variant; id is accepted too. Empty = not ours
 // (e.g. the attached stand-ins, which stream to the PipeWire default).

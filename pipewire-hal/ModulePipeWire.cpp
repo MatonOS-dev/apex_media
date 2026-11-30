@@ -262,7 +262,7 @@ void ModulePipeWire::removeNode(uint32_t id) {
         identity = it->second.identity;
         mNodes.erase(it);
     }
-    setPipeWireDevice(id, identity, "", false, input);
+    setPipeWireDevice(id, "", identity, "", false, input);
 }
 
 void ModulePipeWire::bindSpeakerMetadata(uint32_t id) {
@@ -372,7 +372,7 @@ bool ModulePipeWire::publishNode(uint32_t id, const std::string& nodeName,
     }
     // AudioService is the sole owner of external-device connect/disconnect.
     // The event lets the system bridge report this port through AudioManager.
-    setPipeWireDevice(id, identity, name, true, input);
+    setPipeWireDevice(id, nodeName, identity, name, true, input);
     return true;
 }
 

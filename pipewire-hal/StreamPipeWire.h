@@ -40,7 +40,7 @@ class StreamPipeWire : public StreamCommonImpl {
     static void onProcess(void* userData);
     static void onDrained(void* userData);
     ::android::status_t startPipeWire();
-    ::android::status_t connectPipeWireNode(uint32_t targetNode);
+    ::android::status_t connectPipeWireNode(const std::string& targetName);
     bool reconnectPipeWireIfDue();
     ::android::status_t transferWithoutPipeWire(void* buffer, size_t frameCount,
                                                 size_t* actualFrameCount, int32_t* latencyMs);

@@ -145,7 +145,7 @@ StreamPipeWire::~StreamPipeWire() {
 
     const auto& devices = getConnectedDevices();
     if (!mInput && !devices.empty()) mActiveIdentity = pipeWireIdentity(devices.front().address);
-    const uint32_t targetNode = getPipeWireTargetNode(mActiveIdentity);
+    const std::string targetNode = getPipeWireTargetName(mActiveIdentity);
     pw_properties* properties = pw_properties_new(
             PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, mInput ? "Capture" : "Playback",
             PW_KEY_MEDIA_ROLE, "Music", PW_KEY_NODE_NAME, nodeName, PW_KEY_NODE_DESCRIPTION,
@@ -198,7 +198,21 @@ StreamPipeWire::~StreamPipeWire() {
     return ::android::OK;
 }
 
-::android::status_t StreamPipeWire::connectPipeWireNode(uint32_t targetNode) {
+::android::status_t StreamPipeWire::connectPipeWireNode(const std::string& targetNode) {
+    // Target by node.name: PipeWire ids are reused and a network sink that is
+    // re-created gets a new id, which a numeric node.target would miss. An
+    // empty name clears the target so the session manager picks the default.
+    const spa_dict_item targetItems[] = {
+            SPA_DICT_ITEM_INIT(PW_KEY_TARGET_OBJECT,
+                               targetNode.empty() ? nullptr : targetNode.c_str()),
+            SPA_DICT_ITEM_INIT("node.target", nullptr)};
+    const spa_dict targetDict = SPA_DICT_INIT(targetItems, 2);
+    const int updateResult = pw_stream_update_properties(mStream, &targetDict);
+    if (updateResult < 0) {
+        LOG(ERROR) << __func__ << ": pw_stream_update_properties(target.object) failed target="
+                   << targetNode << " result=" << updateResult;
+        return ::android::NO_INIT;
+    }
     uint8_t podBuffer[1024];
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(podBuffer, sizeof(podBuffer));
     const spa_pod* params[] = {static_cast<const spa_pod*>(spa_pod_builder_add_object(
@@ -210,7 +224,7 @@ StreamPipeWire::~StreamPipeWire() {
             SPA_FORMAT_AUDIO_channels, SPA_POD_Int(mChannels)))};
     mState = PW_STREAM_STATE_UNCONNECTED;
     const int result = pw_stream_connect(
-            mStream, mInput ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, targetNode,
+            mStream, mInput ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY,
             static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
             params, 1);
     if (result < 0) {
@@ -568,7 +582,14 @@ ndk::ScopedAStatus StreamPipeWire::setConnectedDevices(
     if (!status.isOk()) return status;
     if (mInput || devices.empty()) return status;
     mActiveIdentity = pipeWireIdentity(devices.front().address);
-    const uint32_t targetNode = getPipeWireTargetNode(mActiveIdentity);
+    const std::string targetNode = getPipeWireTargetName(mActiveIdentity);
+    if (targetNode.empty()) {
+        LOG(ERROR) << __func__ << ": no PipeWire node for address=" << mActiveIdentity
+                   << "; stream follows the default sink";
+    }
+    LOG(INFO) << __func__ << ": address=" << mActiveIdentity << " target.object=" << targetNode
+              << " live=" << (!mPipeWireDown && mState != PW_STREAM_STATE_ERROR &&
+                              mStream != nullptr && mLoop != nullptr);
     if (!mPipeWireDown && mState != PW_STREAM_STATE_ERROR &&
         mStream != nullptr && mLoop != nullptr) {
         pw_thread_loop_lock(mLoop);
