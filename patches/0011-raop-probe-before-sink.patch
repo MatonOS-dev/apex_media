@@ -1,0 +1,110 @@
+From: MatonOS
+Subject: [PATCH] module-raop-sink: probe the receiver before creating the sink
+
+Stock RAOP creates the sink at once and contacts the receiver only when
+audio starts; a receiver that refuses (unreachable ports, password)
+destroys the module mid-playback and the sink flaps in and out of every
+app. Connect at load through SETUP, tear down, and only then create the
+sink, so apps see only receivers that accept audio.
+---
+--- a/src/modules/module-raop-sink.c
++++ b/src/modules/module-raop-sink.c
+@@ -928,6 +928,29 @@
+ 	return res;
+ }
+ 
++static int rtsp_do_teardown(struct impl *impl);
++static void connection_cleanup(struct impl *impl);
++static int create_stream(struct impl *impl);
++
++/* SETUP succeeded: the receiver accepts audio from us. The first time,
++ * this is the load probe: hang up and only now create the sink, so apps
++ * never see a receiver that cannot play. */
++static void rtsp_ready(struct impl *impl)
++{
++	impl->ready = true;
++	if (impl->stream == NULL) {
++		pw_log_info("probe ok, creating sink");
++		rtsp_do_teardown(impl);
++		/* Not ready until the next SETUP, also before the reply lands. */
++		connection_cleanup(impl);
++		if (create_stream(impl) < 0)
++			pw_impl_module_schedule_destroy(impl->module);
++		return;
++	}
++	if (rtp_stream_get_state(impl->stream, NULL) == PW_STREAM_STATE_STREAMING)
++		rtsp_do_record(impl);
++}
++
+ static void
+ on_server_source_io(void *data, int fd, uint32_t mask)
+ {
+@@ -950,9 +973,7 @@
+ 		if (res != 0)
+ 			goto error;
+ 
+-		impl->ready = true;
+-		if (rtp_stream_get_state(impl->stream, NULL) == PW_STREAM_STATE_STREAMING)
+-			rtsp_do_record(impl);
++		rtsp_ready(impl);
+ 	}
+ 	return;
+ error:
+@@ -1042,9 +1063,7 @@
+ 		impl->control_source = pw_loop_add_io(impl->loop, impl->control_fd,
+ 				SPA_IO_IN, false, on_control_source_io, impl);
+ 
+-		impl->ready = true;
+-		if (rtp_stream_get_state(impl->stream, NULL) == PW_STREAM_STATE_STREAMING)
+-			rtsp_do_record(impl);
++		rtsp_ready(impl);
+ 		break;
+ 	default:
+ 		return 0;
+@@ -1753,6 +1772,18 @@
+ 	}
+ }
+ 
++static int create_stream(struct impl *impl)
++{
++	impl->stream = rtp_stream_new(impl->core,
++			PW_DIRECTION_INPUT, pw_properties_copy(impl->stream_props),
++			&stream_events, impl);
++	if (impl->stream == NULL) {
++		pw_log_error("can't create raop stream: %m");
++		return -errno;
++	}
++	return 0;
++}
++
+ SPA_EXPORT
+ int pipewire__module_init(struct pw_impl_module *module, const char *args)
+ {
+@@ -1958,15 +1989,6 @@
+ 			&impl->core_listener,
+ 			&core_events, impl);
+ 
+-	impl->stream = rtp_stream_new(impl->core,
+-			PW_DIRECTION_INPUT, pw_properties_copy(impl->stream_props),
+-			&stream_events, impl);
+-	if (impl->stream == NULL) {
+-		res = -errno;
+-		pw_log_error("can't create raop stream: %m");
+-		goto error;
+-	}
+-
+ 	impl->headers = pw_properties_new(NULL, NULL);
+ 
+ 	impl->rtsp = pw_rtsp_client_new(impl->loop, NULL, 0);
+@@ -1980,6 +2002,11 @@
+ 
+ 	pw_impl_module_update_properties(module, &SPA_DICT_INIT_ARRAY(module_props));
+ 
++	/* Probe before creating the sink; see rtsp_ready(). */
++	if ((res = rtsp_do_connect(impl)) < 0) {
++		pw_log_error("can't connect to receiver: %s", spa_strerror(res));
++		pw_impl_module_schedule_destroy(module);
++	}
+ 	return 0;
+ 
+ error:

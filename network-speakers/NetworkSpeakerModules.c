@@ -21,7 +21,7 @@ struct speaker {
     struct pw_impl_module *module;
     struct spa_hook listener;
     bool changed, removed;
-    time_t refreshed;
+    time_t refreshed, failed;
 };
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct speaker *speakers;
@@ -30,11 +30,14 @@ static struct pw_impl_metadata *metadata;
 static struct spa_hook metadata_listener, module_listener;
 static struct pw_context *context;
 static struct spa_source *event, *timer;
+/* A refused receiver is retried slowly; it is not visible meanwhile. */
+#define RETRY_SECONDS 30
 static void destroyed(void *data) {
     struct speaker *s = data;
     spa_hook_remove(&s->listener);
     s->module = NULL;
-    ERROR("sink module destroyed id=%s; retrying while advertised", s->id);
+    s->failed = monotonic_seconds();
+    ERROR("sink module destroyed id=%s; retrying in %ds while advertised", s->id, RETRY_SECONDS);
 }
 static const struct pw_impl_module_events events = {
     .version = PW_VERSION_IMPL_MODULE_EVENTS, .destroy = destroyed,
@@ -56,8 +59,9 @@ static void reconcile(void *unused, uint64_t count) {
             free(s->id); free(s->args); free(s->kind); free(s);
             continue;
         }
+        if (s->changed) s->failed = 0;
         s->changed = false;
-        if (!s->module) {
+        if (!s->module && (!s->failed || monotonic_seconds() - s->failed >= RETRY_SECONDS)) {
             const char *name = strcmp(s->kind, "raop") == 0 ?
                 "libpipewire-module-raop-sink" : "libpipewire-module-maton-snapcast";
             s->module = pw_context_load_module(context, name, s->args, NULL);
