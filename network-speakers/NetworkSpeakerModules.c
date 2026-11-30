@@ -22,7 +22,10 @@ struct speaker {
     struct pw_impl_module *module;
     struct spa_hook listener;
     bool changed, removed;
-    time_t refreshed, failed;
+    time_t refreshed;
+    /* A failed receiver waits until it re-announces itself or the user asks again. */
+    bool failed;
+    char *attempt;
     /* Probe: silence played into a fresh sink; usable once it survives PROBE_SECONDS. */
     struct pw_stream *probe;
     struct spa_hook probe_listener;
@@ -37,8 +40,6 @@ static struct pw_impl_metadata *metadata;
 static struct spa_hook metadata_listener, module_listener;
 static struct pw_context *context;
 static struct spa_source *event, *timer;
-/* A refused receiver is retried slowly; it is not visible meanwhile. */
-#define RETRY_SECONDS 30
 /* Stock sinks contact the receiver only when audio flows, and destroy themselves
  * within a second or two when it refuses. Surviving this long while playing means
  * it accepted us. */
@@ -123,12 +124,12 @@ static void check_probe(struct speaker *s) {
         stop_probe(s);
         set_usable(s, true);
     } else if (now - s->started >= PROBE_TIMEOUT_SECONDS) {
-        ERROR("probe id=%s never started streaming; retrying in %ds", s->id, RETRY_SECONDS);
+        ERROR("probe id=%s never started streaming; waiting for re-announce or retry", s->id);
         stop_probe(s);
         spa_hook_remove(&s->listener);
         pw_impl_module_destroy(s->module);
         s->module = NULL;
-        s->failed = now;
+        s->failed = true;
     }
 }
 static void destroyed(void *data) {
@@ -137,8 +138,8 @@ static void destroyed(void *data) {
     s->module = NULL;
     stop_probe(s);
     set_usable(s, false);
-    s->failed = monotonic_seconds();
-    ERROR("sink module destroyed id=%s; retrying in %ds while advertised", s->id, RETRY_SECONDS);
+    s->failed = true;
+    ERROR("sink module destroyed id=%s; waiting for re-announce or retry", s->id);
 }
 static const struct pw_impl_module_events events = {
     .version = PW_VERSION_IMPL_MODULE_EVENTS, .destroy = destroyed,
@@ -159,12 +160,12 @@ static void reconcile(void *unused, uint64_t count) {
         }
         if (s->removed) {
             *p = s->next;
-            free(s->id); free(s->args); free(s->kind); free(s->node_name); free(s);
+            free(s->id); free(s->args); free(s->kind); free(s->node_name); free(s->attempt); free(s);
             continue;
         }
-        if (s->changed) s->failed = 0;
+        if (s->changed) s->failed = false;
         s->changed = false;
-        if (!s->module && (!s->failed || monotonic_seconds() - s->failed >= RETRY_SECONDS)) {
+        if (!s->module && !s->failed) {
             const char *name = strcmp(s->kind, "raop") == 0 ?
                 "libpipewire-module-raop-sink" : "libpipewire-module-maton-snapcast";
             s->module = pw_context_load_module(context, name, s->args, NULL);
@@ -182,12 +183,17 @@ static int update(const char *command, const char *json) {
     struct pw_properties *props = pw_properties_new_string(json);
     if (!props) { ERROR("cannot parse network speaker request errno=%d", errno); return -EINVAL; }
     pw_properties_set(props, "_lease", NULL);
+    /* "_attempt" changes when the user picks the speaker again; it is not a sink argument. */
+    const char *attempt_value = pw_properties_get(props, "_attempt");
+    char *attempt = attempt_value ? strdup(attempt_value) : NULL;
+    if (attempt_value && !attempt) { pw_properties_free(props); ERROR("attempt allocation failed errno=%d", errno); return -ENOMEM; }
+    pw_properties_set(props, "_attempt", NULL);
     char *canonical = NULL;
     size_t size = 0;
     FILE *f = open_memstream(&canonical, &size);
-    if (!f) { pw_properties_free(props); ERROR("network serialization failed errno=%d", errno); return -ENOMEM; }
+    if (!f) { free(attempt); pw_properties_free(props); ERROR("network serialization failed errno=%d", errno); return -ENOMEM; }
     fputc('{', f); pw_properties_serialize_dict(f, &props->dict, 0); fputc('}', f);
-    if (fclose(f) < 0) { free(canonical); pw_properties_free(props); ERROR("network serialization close errno=%d", errno); return -EIO; }
+    if (fclose(f) < 0) { free(attempt); free(canonical); pw_properties_free(props); ERROR("network serialization close errno=%d", errno); return -EIO; }
     json = canonical;
     const char *id = pw_properties_get(props, "id");
     const char *kind = pw_properties_get(props, "kind");
@@ -196,7 +202,7 @@ static int update(const char *command, const char *json) {
     if (!reset && (!id || (!remove && (!kind ||
             (strcmp(kind, "raop") && strcmp(kind, "snapcast")))))) {
         ERROR("invalid network speaker command=%s", command);
-        free(canonical); pw_properties_free(props); return -EINVAL;
+        free(attempt); free(canonical); pw_properties_free(props); return -EINVAL;
     }
     pthread_mutex_lock(&mutex);
     struct speaker *s;
@@ -216,19 +222,23 @@ static int update(const char *command, const char *json) {
             if (!args || !type) { free(args); free(type); goto nomem; }
             free(s->args); free(s->kind); s->args = args; s->kind = type; s->changed = true;
         }
+        if (attempt && (!s->attempt || strcmp(s->attempt, attempt))) {
+            free(s->attempt); s->attempt = attempt; attempt = NULL;
+            s->failed = false;
+        }
         s->removed = false;
         s->refreshed = monotonic_seconds();
     } else if (s && remove) s->removed = true;
     pw_loop_signal_event(loop, event);
     pthread_mutex_unlock(&mutex);
-    free(canonical); pw_properties_free(props);
+    free(attempt); free(canonical); pw_properties_free(props);
     return 0;
 nomem:
     ERROR("network speaker allocation failed errno=%d", errno);
     /* Drop a newly allocated incomplete record before the loop sees it. */
     if (s && !s->args) s->removed = true;
     pw_loop_signal_event(loop, event);
-    pthread_mutex_unlock(&mutex); free(canonical); pw_properties_free(props); return -ENOMEM;
+    pthread_mutex_unlock(&mutex); free(attempt); free(canonical); pw_properties_free(props); return -ENOMEM;
 }
 
 static int property(void *data, uint32_t subject, const char *key, const char *type, const char *value) {
