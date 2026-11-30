@@ -1,0 +1,20 @@
+From: MatonOS
+Subject: [PATCH] module-raop-sink: send the sender's name
+
+Receivers such as macOS ask "<name> wants to AirPlay" and showed an
+empty name: stock RAOP sends only User-Agent. Send the optional
+raop.client.name as X-Apple-Client-Name, as Apple senders do.
+---
+--- a/src/modules/module-raop-sink.c
++++ b/src/modules/module-raop-sink.c
+@@ -1450,6 +1450,10 @@
+ 
+ 	pw_properties_set(impl->headers, "User-Agent", DEFAULT_USER_NAME "/" PACKAGE_VERSION);
+ 
++	/* Shown by receivers that ask before accepting a sender. */
++	pw_properties_set(impl->headers, "X-Apple-Client-Name",
++			pw_properties_get(impl->props, "raop.client.name"));
++
+ 	pw_rtsp_client_send(impl->rtsp, "OPTIONS", &impl->headers->dict,
+ 			NULL, NULL, rtsp_options_reply, impl);
+ }
