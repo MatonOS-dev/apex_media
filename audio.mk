@@ -81,3 +81,8 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.bluetooth.leaudio_offload.supported=false \
     ro.bluetooth.a2dp_offload.supported=false
 endif
+
+# PipeWire runs as uid audio and streams to AirPlay speakers on the LAN; Android 17
+# blocks local-network traffic for uids without ACCESS_LOCAL_NETWORK.
+PRODUCT_COPY_FILES += \
+    device/maton/pc_x86_64/audio/config/matonos-audio-network.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/permissions/matonos-audio-network.xml

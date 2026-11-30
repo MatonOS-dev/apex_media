@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PipeWire (uid audio) streams to AirPlay speakers on the local network. -->
+<permissions>
+    <assign-permission name="android.permission.INTERNET" uid="audio" />
+    <assign-permission name="android.permission.ACCESS_LOCAL_NETWORK" uid="audio" />
+</permissions>
