@@ -276,27 +276,43 @@ public final class ReceiverService extends Service {
 
     private void readAudio(InputStream stream) throws IOException {
         try (BufferedInputStream input = new BufferedInputStream(stream)) {
-            byte[] buffer = new byte[16384];
+            byte[] buffer = new byte[16387];
+            int carry = 0;
             int count;
-            while (!stopping && (count = input.read(buffer)) != -1) {
-                if (count == 0) continue;
+            while (!stopping && (count = input.read(buffer, carry, buffer.length - carry)) != -1) {
+                int total = carry + count;
+                int aligned = total & ~3; // S16 stereo PCM is four bytes per frame.
+                if (aligned == 0) {
+                    carry = total;
+                    continue;
+                }
                 lastAudioAt = System.currentTimeMillis();
                 audioFlow = true;
                 ensureAudioFocusAndTrack();
                 synchronized (audioLock) {
                     if (hasAudioFocus && audioTrack != null && audioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
                         int offset = 0;
-                        while (offset < count && !stopping && hasAudioFocus) {
-                            int written = audioTrack.write(buffer, offset, count - offset, AudioTrack.WRITE_BLOCKING);
+                        while (offset < aligned && !stopping && hasAudioFocus) {
+                            int written = audioTrack.write(buffer, offset, aligned - offset, AudioTrack.WRITE_BLOCKING);
                             if (written < 0) {
-                                Log.e(TAG, "AudioTrack.write failed code=" + written + " offset=" + offset + " bytes=" + count);
+                                Log.e(TAG, "AudioTrack.write failed code=" + written + " offset=" + offset + " bytes=" + aligned);
                                 throw new IOException("AudioTrack.write returned " + written);
                             }
                             if (written == 0) throw new IOException("AudioTrack.write returned zero for non-empty audio");
+                            if ((written & 3) != 0) {
+                                Log.e(TAG, "AudioTrack.write returned a partial PCM frame bytes=" + written);
+                                throw new IOException("AudioTrack.write returned a non-frame-aligned byte count");
+                            }
                             offset += written;
                         }
                     }
                 }
+                carry = total - aligned;
+                if (carry > 0) System.arraycopy(buffer, aligned, buffer, 0, carry);
+            }
+            if (carry != 0 && !stopping) {
+                Log.e(TAG, "Shairport stdout ended with a partial S16 stereo frame bytes=" + carry);
+                throw new IOException("Shairport stdout ended mid-frame");
             }
         }
     }
