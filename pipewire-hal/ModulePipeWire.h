@@ -2,8 +2,10 @@
 
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
+#include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <spa/utils/hook.h>
 
@@ -47,7 +49,21 @@ class ModulePipeWire final : public Module {
     static void onCoreError(void* userData, uint32_t id, int seq, int result,
                             const char* message);
     static void onRetryTimer(void* userData, uint64_t expirations);
+    // A network speaker sink (AirPlay/Snapcast) waits here until the loader in
+    // the PipeWire daemon flags it usable, so apps never see a dead speaker.
+    struct NetworkNode {
+        std::string nodeName;
+        std::string name;
+    };
+    static int onMetadataProperty(void* userData, uint32_t subject, const char* key,
+                                  const char* type, const char* value);
     void handleNode(uint32_t id, const spa_dict* props);
+    bool publishNode(uint32_t id, const std::string& nodeName, const std::string& name,
+                     bool input);
+    void removeNode(uint32_t id);
+    void setUsable(const std::string& nodeName, bool usable);
+    void bindSpeakerMetadata(uint32_t id);
+    void dropSpeakerMetadata();
     void scheduleRetry();
     bool connectDiscovery();
     void dropDiscoveryNodes();
@@ -65,6 +81,12 @@ class ModulePipeWire final : public Module {
     bool mDiscoveryConnected = false;
     std::mutex mDeviceMutex;
     std::map<uint32_t, DeviceNode> mNodes;
+    // Discovery-loop thread only.
+    pw_metadata* mSpeakerMetadata = nullptr;
+    uint32_t mSpeakerMetadataId = SPA_ID_INVALID;
+    spa_hook mSpeakerMetadataListener{};
+    std::map<uint32_t, NetworkNode> mNetworkNodes;
+    std::set<std::string> mUsable;
 };
 
 }  // namespace aidl::android::hardware::audio::core

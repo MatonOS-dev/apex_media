@@ -9,6 +9,7 @@
 #include <string.h>
 #include <android/log.h>
 #include <pipewire/impl.h>
+#include <spa/param/audio/format-utils.h>
 #define ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "MatonNetworkAudio", __VA_ARGS__)
 static time_t monotonic_seconds(void) {
     struct timespec now;
@@ -22,6 +23,12 @@ struct speaker {
     struct spa_hook listener;
     bool changed, removed;
     time_t refreshed, failed;
+    /* Probe: silence played into a fresh sink; usable once it survives PROBE_SECONDS. */
+    struct pw_stream *probe;
+    struct spa_hook probe_listener;
+    time_t streaming, started;
+    char *node_name;
+    bool usable;
 };
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct speaker *speakers;
@@ -32,10 +39,104 @@ static struct pw_context *context;
 static struct spa_source *event, *timer;
 /* A refused receiver is retried slowly; it is not visible meanwhile. */
 #define RETRY_SECONDS 30
+/* Stock sinks contact the receiver only when audio flows, and destroy themselves
+ * within a second or two when it refuses. Surviving this long while playing means
+ * it accepted us. */
+#define PROBE_SECONDS 5
+#define PROBE_TIMEOUT_SECONDS 20
+#define USABLE_PREFIX "usable/"
+static struct pw_core *probe_core;
+
+/* "usable/<node.name>" in our metadata tells the HAL to show the sink to Android. */
+static void set_usable(struct speaker *s, bool usable) {
+    if (s->usable == usable || !s->node_name || !metadata) return;
+    s->usable = usable;
+    char *key = NULL;
+    if (asprintf(&key, USABLE_PREFIX "%s", s->node_name) < 0) {
+        ERROR("usable key allocation id=%s errno=%d", s->id, errno); return;
+    }
+    int res = pw_impl_metadata_set_property(metadata, PW_ID_CORE, key,
+                                            usable ? "Spa:String" : NULL, usable ? "true" : NULL);
+    if (res < 0) ERROR("usable flag id=%s result=%d", s->id, res);
+    free(key);
+}
+static void stop_probe(struct speaker *s) {
+    if (!s->probe) return;
+    spa_hook_remove(&s->probe_listener);
+    pw_stream_destroy(s->probe);
+    s->probe = NULL;
+}
+static void probe_state(void *data, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
+    struct speaker *s = data;
+    (void)old;
+    if (state == PW_STREAM_STATE_STREAMING && !s->streaming) s->streaming = monotonic_seconds();
+    if (state == PW_STREAM_STATE_ERROR) ERROR("probe stream id=%s error=%s", s->id, error ? error : "unknown");
+}
+static void probe_process(void *data) {
+    struct speaker *s = data;
+    struct pw_buffer *b = pw_stream_dequeue_buffer(s->probe);
+    if (!b) return;
+    struct spa_data *d = &b->buffer->datas[0];
+    if (d->data) {
+        uint32_t size = d->maxsize;
+        if (b->requested) size = SPA_MIN(size, (uint32_t)(b->requested * 2 * sizeof(float)));
+        memset(d->data, 0, size);
+        d->chunk->offset = 0; d->chunk->stride = 2 * sizeof(float); d->chunk->size = size;
+    }
+    pw_stream_queue_buffer(s->probe, b);
+}
+static const struct pw_stream_events probe_events = {
+    PW_VERSION_STREAM_EVENTS, .state_changed = probe_state, .process = probe_process,
+};
+static void start_probe(struct speaker *s) {
+    struct pw_properties *args = pw_properties_new_string(s->args);
+    const char *name = args ? pw_properties_get(args, PW_KEY_NODE_NAME) : NULL;
+    free(s->node_name);
+    s->node_name = name ? strdup(name) : NULL;
+    pw_properties_free(args);
+    if (!s->node_name) { ERROR("speaker id=%s has no node.name; cannot probe", s->id); return; }
+    if (!probe_core) probe_core = pw_context_connect_self(context, NULL, 0);
+    if (!probe_core) { ERROR("probe core connect failed errno=%d", errno); return; }
+    s->probe = pw_stream_new(probe_core, "network-speaker-probe", pw_properties_new(
+            PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback",
+            PW_KEY_TARGET_OBJECT, s->node_name, PW_KEY_NODE_DONT_RECONNECT, "true", NULL));
+    if (!s->probe) { ERROR("probe stream id=%s errno=%d", s->id, errno); return; }
+    pw_stream_add_listener(s->probe, &s->probe_listener, &probe_events, s);
+    uint8_t buffer[512];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const struct spa_pod *params[1] = { spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat,
+            &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32, .channels = 2, .rate = 44100)) };
+    s->streaming = 0;
+    s->started = monotonic_seconds();
+    int res = pw_stream_connect(s->probe, PW_DIRECTION_OUTPUT, PW_ID_ANY,
+            PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, 1);
+    if (res < 0) { ERROR("probe connect id=%s result=%d", s->id, res); stop_probe(s); }
+}
+/* Runs every reconcile tick for a loaded sink that is not yet usable. */
+static void check_probe(struct speaker *s) {
+    time_t now = monotonic_seconds();
+    if (!s->probe) {
+        if (!s->usable) start_probe(s);
+        return;
+    }
+    if (s->streaming && now - s->streaming >= PROBE_SECONDS) {
+        stop_probe(s);
+        set_usable(s, true);
+    } else if (now - s->started >= PROBE_TIMEOUT_SECONDS) {
+        ERROR("probe id=%s never started streaming; retrying in %ds", s->id, RETRY_SECONDS);
+        stop_probe(s);
+        spa_hook_remove(&s->listener);
+        pw_impl_module_destroy(s->module);
+        s->module = NULL;
+        s->failed = now;
+    }
+}
 static void destroyed(void *data) {
     struct speaker *s = data;
     spa_hook_remove(&s->listener);
     s->module = NULL;
+    stop_probe(s);
+    set_usable(s, false);
     s->failed = monotonic_seconds();
     ERROR("sink module destroyed id=%s; retrying in %ds while advertised", s->id, RETRY_SECONDS);
 }
@@ -53,10 +154,12 @@ static void reconcile(void *unused, uint64_t count) {
             spa_hook_remove(&s->listener);
             pw_impl_module_destroy(s->module);
             s->module = NULL;
+            stop_probe(s);
+            set_usable(s, false);
         }
         if (s->removed) {
             *p = s->next;
-            free(s->id); free(s->args); free(s->kind); free(s);
+            free(s->id); free(s->args); free(s->kind); free(s->node_name); free(s);
             continue;
         }
         if (s->changed) s->failed = 0;
@@ -69,6 +172,7 @@ static void reconcile(void *unused, uint64_t count) {
                                  name, s->id, errno, strerror(errno));
             else pw_impl_module_add_listener(s->module, &s->listener, &events, s);
         }
+        if (s->module) check_probe(s);
         p = &s->next;
     }
     pthread_mutex_unlock(&mutex);
@@ -130,6 +234,7 @@ nomem:
 static int property(void *data, uint32_t subject, const char *key, const char *type, const char *value) {
     (void)data; (void)subject; (void)type;
     if (!key || !value) return 0;
+    if (!strncmp(key, USABLE_PREFIX, strlen(USABLE_PREFIX))) return 0; /* our own flags */
     int res = update(!strcmp(key, "_reset") ? "network_reset" : "network_upsert", value);
     if (res < 0) ERROR("network metadata update key=%s result=%d", key, res);
     return 0;
@@ -142,6 +247,7 @@ static void cleanup(void *data) {
     if (event) pw_loop_destroy_source(loop, event);
     for (struct speaker *s = speakers; s; s = s->next) s->removed = true;
     reconcile(NULL, 0);
+    if (probe_core) { pw_core_disconnect(probe_core); probe_core = NULL; }
 }
 SPA_EXPORT int pipewire__module_init(struct pw_impl_module *module, const char *args) {
     (void)args;

@@ -79,6 +79,11 @@ ModulePipeWire::~ModulePipeWire() {
         pw_loop_destroy_source(pw_thread_loop_get_loop(mDiscoveryLoop), mRetryTimer);
         mRetryTimer = nullptr;
     }
+    if (mSpeakerMetadata != nullptr) {
+        spa_hook_remove(&mSpeakerMetadataListener);
+        pw_proxy_destroy(reinterpret_cast<pw_proxy*>(mSpeakerMetadata));
+        mSpeakerMetadata = nullptr;
+    }
     if (mRegistryListenerInstalled) {
         spa_hook_remove(&mRegistryListener);
         mRegistryListenerInstalled = false;
@@ -161,6 +166,7 @@ void ModulePipeWire::scheduleRetry() {
 void ModulePipeWire::onRetryTimer(void* userData, uint64_t) {
     auto* self = static_cast<ModulePipeWire*>(userData);
     if (self->mDiscoveryConnected) return;
+    self->dropSpeakerMetadata();
     if (self->mRegistryListenerInstalled) {
         spa_hook_remove(&self->mRegistryListener);
         self->mRegistryListenerInstalled = false;
@@ -208,27 +214,116 @@ void ModulePipeWire::dropDiscoveryNodes() {
         for (const auto& [id, node] : mNodes) ids.push_back(id);
     }
     for (uint32_t id : ids) onRegistryGlobalRemove(this, id);
+    mNetworkNodes.clear();
+    dropSpeakerMetadata();
+}
+
+static constexpr char kSpeakerMetadataName[] = "matonos-network-speakers";
+static constexpr char kUsablePrefix[] = "usable/";
+
+static bool isNetworkSink(const char* nodeName) {
+    return std::strncmp(nodeName, "raop_sink.", 10) == 0 ||
+           std::strncmp(nodeName, "snapcast_sink.", 14) == 0;
 }
 
 void ModulePipeWire::onRegistryGlobal(void* userData, uint32_t id, uint32_t,
                                       const char* type, uint32_t, const spa_dict* props) {
-    if (type == nullptr || std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) return;
-    static_cast<ModulePipeWire*>(userData)->handleNode(id, props);
+    if (type == nullptr) return;
+    auto* self = static_cast<ModulePipeWire*>(userData);
+    if (std::strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0) {
+        const char* name = property(props, PW_KEY_METADATA_NAME);
+        if (name != nullptr && std::strcmp(name, kSpeakerMetadataName) == 0) {
+            self->bindSpeakerMetadata(id);
+        }
+        return;
+    }
+    if (std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) return;
+    self->handleNode(id, props);
 }
 
 void ModulePipeWire::onRegistryGlobalRemove(void* userData, uint32_t id) {
     auto* self = static_cast<ModulePipeWire*>(userData);
+    if (id == self->mSpeakerMetadataId) {
+        self->dropSpeakerMetadata();
+        return;
+    }
+    self->mNetworkNodes.erase(id);
+    self->removeNode(id);
+}
+
+void ModulePipeWire::removeNode(uint32_t id) {
     bool input = false;
     std::string identity;
     {
-        std::lock_guard lock(self->mDeviceMutex);
-        auto it = self->mNodes.find(id);
-        if (it == self->mNodes.end()) return;
+        std::lock_guard lock(mDeviceMutex);
+        auto it = mNodes.find(id);
+        if (it == mNodes.end()) return;
         input = it->second.input;
         identity = it->second.identity;
-        self->mNodes.erase(it);
+        mNodes.erase(it);
     }
     setPipeWireDevice(id, identity, "", false, input);
+}
+
+void ModulePipeWire::bindSpeakerMetadata(uint32_t id) {
+    dropSpeakerMetadata();
+    mSpeakerMetadata = static_cast<pw_metadata*>(
+            pw_registry_bind(mRegistry, id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0));
+    if (mSpeakerMetadata == nullptr) {
+        PLOG(ERROR) << __func__ << ": cannot bind " << kSpeakerMetadataName << " id=" << id;
+        return;
+    }
+    static const pw_metadata_events events = [] {
+        pw_metadata_events value{};
+        value.version = PW_VERSION_METADATA_EVENTS;
+        value.property = &ModulePipeWire::onMetadataProperty;
+        return value;
+    }();
+    mSpeakerMetadataId = id;
+    pw_metadata_add_listener(mSpeakerMetadata, &mSpeakerMetadataListener, &events, this);
+}
+
+void ModulePipeWire::dropSpeakerMetadata() {
+    if (mSpeakerMetadata == nullptr) return;
+    spa_hook_remove(&mSpeakerMetadataListener);
+    pw_proxy_destroy(reinterpret_cast<pw_proxy*>(mSpeakerMetadata));
+    mSpeakerMetadata = nullptr;
+    mSpeakerMetadataId = SPA_ID_INVALID;
+    const std::set<std::string> usable = std::move(mUsable);
+    mUsable.clear();
+    for (const auto& nodeName : usable) setUsable(nodeName, false);
+}
+
+int ModulePipeWire::onMetadataProperty(void* userData, uint32_t, const char* key, const char*,
+                                       const char* value) {
+    auto* self = static_cast<ModulePipeWire*>(userData);
+    if (key == nullptr) {  // whole metadata cleared
+        const std::set<std::string> usable = std::move(self->mUsable);
+        self->mUsable.clear();
+        for (const auto& nodeName : usable) self->setUsable(nodeName, false);
+        return 0;
+    }
+    if (std::strncmp(key, kUsablePrefix, sizeof(kUsablePrefix) - 1) != 0) return 0;
+    const std::string nodeName = key + sizeof(kUsablePrefix) - 1;
+    self->setUsable(nodeName, value != nullptr && std::strcmp(value, "true") == 0);
+    return 0;
+}
+
+void ModulePipeWire::setUsable(const std::string& nodeName, bool usable) {
+    if (usable) {
+        mUsable.insert(nodeName);
+    } else {
+        mUsable.erase(nodeName);
+    }
+    LOG(INFO) << __func__ << ": node.name=" << nodeName << " usable=" << usable;
+    for (const auto& [id, node] : mNetworkNodes) {
+        if (node.nodeName != nodeName) continue;
+        if (usable) {
+            publishNode(id, node.nodeName, node.name, false);
+        } else {
+            removeNode(id);
+        }
+    }
 }
 
 void ModulePipeWire::handleNode(uint32_t id, const spa_dict* props) {
@@ -246,25 +341,39 @@ void ModulePipeWire::handleNode(uint32_t id, const spa_dict* props) {
     const std::string name = shownName;
     // A digest of node.name is the framework-visible stable address. PipeWire
     // global IDs remain private to the node table and are never published.
-    const std::string identity = shortIdentity(nodeName);
+    if (!input && isNetworkSink(nodeName)) {
+        mNetworkNodes[id] = NetworkNode{nodeName, name};
+        if (mUsable.count(nodeName) == 0) {
+            LOG(INFO) << __func__ << ": network node id=" << id << " node.name=" << nodeName
+                      << " waits for usable flag";
+            return;
+        }
+    }
+    publishNode(id, nodeName, name, input);
+}
+
+bool ModulePipeWire::publishNode(uint32_t id, const std::string& nodeName,
+                                 const std::string& name, bool input) {
+    const std::string identity = shortIdentity(nodeName.c_str());
     LOG(INFO) << __func__ << ": node id=" << id << " node.name=" << nodeName
               << " address=" << identity;
     DeviceNode node{id, identity, name, "", input};
     node.portName = input ? kInputTemplate : kOutputTemplate;
     {
         std::lock_guard lock(mDeviceMutex);
-        if (mNodes.find(id) != mNodes.end()) return;
+        if (mNodes.find(id) != mNodes.end()) return false;
         auto [seen, inserted] = seenIdentities().emplace(identity, nodeName);
         if (!inserted && seen->second != nodeName) {
             LOG(ERROR) << __func__ << ": address collision " << identity << " between node.name="
                        << seen->second << " and node.name=" << nodeName << "; skipping id=" << id;
-            return;
+            return false;
         }
         mNodes[id] = node;
     }
     // AudioService is the sole owner of external-device connect/disconnect.
     // The event lets the system bridge report this port through AudioManager.
     setPipeWireDevice(id, identity, name, true, input);
+    return true;
 }
 
 
