@@ -13,7 +13,9 @@ android {
         ndk { abiFilters 'x86_64' }
     }
     packaging {
-        jniLibs.useLegacyPackaging = true
+        // Uncompressed + page-aligned, as Soong requires for preprocessed imports. A
+        // preinstalled app gets no extraction, so apps.mk copies the libs to its lib dir.
+        jniLibs.useLegacyPackaging = false
     }
     def signingStore = System.getenv('MATON_SIGNING_STORE_FILE')
     if (signingStore) {
